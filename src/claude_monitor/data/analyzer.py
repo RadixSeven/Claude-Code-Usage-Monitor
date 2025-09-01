@@ -7,6 +7,7 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
+from zoneinfo import ZoneInfo  # noqa: F401 -- used in doctests Ruff doesn't see
 
 from claude_monitor.core.models import (
     SessionBlock,
@@ -17,6 +18,92 @@ from claude_monitor.core.models import (
 from claude_monitor.utils.time_utils import TimezoneHandler
 
 logger = logging.getLogger(__name__)
+
+ASSISTANT_LIMIT_REGEX = re.compile(
+    r"^.*limit\s+reached.*resets\s+(\d{1,2})\s*(am|pm).*$", re.IGNORECASE
+)
+
+
+def dst_offset(time: datetime) -> timedelta:
+    """Return the number of hours to offset a time given in Standard Time to
+    Daylight Savings Time (DST).
+
+    Daylight Savings Time (DST) is when clocks are set ahead of the standard
+    time zone hour for several months of the year. In the USA, this is late
+    spring, summer, and early fall. Thus, the mnemonic "spring forward,
+    fall back". This results in increasing the UTC offset by 1 hour. In the
+    Eastern Time Zone, this takes it from UTC-5:00 to UTC-4:00.
+
+    This function checks all months of the year and finds the one with the
+    smallest UTC offset. Then it calculates the amount added to get
+    ``time``'s offset to match and returns the result in hours.
+
+    Args:
+        time (datetime): The datetime to calculate offset for.
+
+    Returns:
+        timedelta: The amount of hours to offset the time.
+
+
+    Examples:
+    ---------
+
+    >>> dst_offset(datetime(2022, 1, 1, tzinfo=ZoneInfo("America/Santiago")))
+    1.0
+    >>> dst_offset(datetime(2022, 6, 1, tzinfo=ZoneInfo("America/Santiago")))
+    0.0
+    >>> dst_offset(datetime(2022, 1, 1, tzinfo=ZoneInfo("America/New_York")))
+    0.0
+    >>> dst_offset(datetime(2022, 6, 1, tzinfo=ZoneInfo("America/New_York")))
+    1.0
+    >>> dst_offset(datetime(2022, 1, 1, tzinfo=ZoneInfo("Australia/Lord_Howe")))
+    0.5
+    >>> dst_offset(datetime(2022, 6, 1, tzinfo=ZoneInfo("Australia/Lord_Howe")))
+    0.0
+    """
+    time_offset = time.utcoffset()
+    min_offset = min(time.replace(month=m, day=1).utcoffset() for m in range(1, 13))
+    return time_offset - min_offset
+
+
+def calculate_24_hour(hour_str: str, raw_am_pm: str) -> Optional[int]:
+    r"""Return the 24-hour hour for an am/pm time
+
+    Args:
+        hour_str (str): The hour string - must match \d+
+        raw_am_pm (str): The am/pm string - must match (am|pm)
+            case-insensitively.
+
+    Returns:
+        Optional[int]: The 24-hour hour or None if it can't be calculated
+
+    Examples:
+    ---------
+
+    >>> calculate_24_hour("13", "am")
+    >>> calculate_24_hour("14", "pm")
+    >>> calculate_24_hour("12", "am")
+    0
+    >>> calculate_24_hour("12", "pm")
+    12
+    >>> calculate_24_hour("1", "PM")
+    13
+    >>> calculate_24_hour("1", "aM")
+    1
+    >>> calculate_24_hour("11", "pm")
+    23
+    """
+    am_pm = raw_am_pm.lower()
+    # Convert to 24 hour time.
+    # Regex guarantees this conversion won't fail
+    base_hour = int(hour_str)
+    if base_hour < 1 or base_hour > 12:
+        return None
+    offset = 0 if am_pm == "am" else 12
+    hour = (
+        (base_hour + 12 - offset) % 24 if base_hour == 12 else (base_hour + offset) % 24
+    )
+    return hour
 
 
 class SessionAnalyzer:
@@ -226,6 +313,9 @@ class SessionAnalyzer:
             return self._process_system_message(raw_data)
         if entry_type == "user":
             return self._process_user_message(raw_data)
+        if entry_type == "assistant":
+            return self._process_assistant_message(raw_data)
+        logger.debug('Message with type "%s" does not have limit data.', entry_type)
 
         return None
 
@@ -275,13 +365,104 @@ class SessionAnalyzer:
         except (ValueError, TypeError):
             return None
 
+    def _process_assistant_message(
+        self, raw_data: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Process assistant messages for limit detection."""
+        timestamp_str = raw_data.get("timestamp")
+        if not timestamp_str:
+            logger.debug("No timestamp for assistant message")
+            return None
+
+        timestamp = self.timezone_handler.parse_timestamp(timestamp_str)
+        if not timestamp:
+            logger.debug(
+                'Failure to parse timestamp "%s" for assistant message', timestamp_str
+            )
+            return None
+
+        message = raw_data.get("message", {})
+        if not isinstance(message, dict):
+            logger.debug('Non-dict message field "%s" for assistant message', message)
+            return None
+
+        content_list = message.get("content", [])
+        if not isinstance(content_list, list):
+            logger.debug(
+                'Non-list content field "%s" for assistant message', content_list
+            )
+            return None
+
+        for item in content_list:
+            if not isinstance(item, dict):
+                logger.debug(
+                    'Skipping non-dict content item "%s" for assistant message', item
+                )
+            if item.get("type") != "text":
+                logger.debug(
+                    'Skipping non-text type content item "%s" for assistant message',
+                    item,
+                )
+                continue
+            text = item.get("text", "")
+            if not isinstance(text, str):
+                logger.debug(
+                    'Skipping content item with non-string text "%s" for assistant message',
+                    text,
+                )
+                continue
+            match = ASSISTANT_LIMIT_REGEX.match(text)
+            if not match:
+                logger.debug(
+                    'Skipping content item whose text ("%s") did not match the limit regex',
+                    text,
+                )
+                if "limit" in text:
+                    logger.warning(
+                        "Assistant limit message that does not match %s: %s",
+                        ASSISTANT_LIMIT_REGEX.pattern,
+                        text,
+                    )
+                continue
+            hour_str, raw_am_pm = match.groups()
+            hour_24 = calculate_24_hour(hour_str, raw_am_pm)
+            local_timestamp = timestamp.astimezone(None)
+            same_day = timestamp.replace(
+                hour=hour_24, minute=0, second=0, microsecond=0
+            )
+            # There's a bug during daylight savings time. The message
+            # reports the hour before the actual reset hour (that is, it
+            # reports standard time.)
+            # We'll have to disable this line when the user is using
+            # a version of Claude Code that fixes that bug.
+            fixed_same_day = same_day + dst_offset(timestamp)
+            reset_time = (
+                fixed_same_day
+                if local_timestamp < fixed_same_day
+                else fixed_same_day + timedelta(days=1)
+            )
+            limit_info = {
+                "type": "general_limit",
+                "timestamp": timestamp,
+                "content": text,
+                "reset_time": reset_time,
+                "raw_data": raw_data,
+                "block_context": self._extract_block_context(raw_data, message),
+            }
+            logger.debug(
+                'Returning limit_info: "%s" from assistant message', limit_info
+            )
+            return limit_info
+
     def _process_user_message(
         self, raw_data: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
         """Process user messages for tool result limit detection."""
         message = raw_data.get("message", {})
-        content_list = message.get("content", [])
+        if not isinstance(message, dict):
+            return None
 
+        content_list = message.get("content", [])
         if not isinstance(content_list, list):
             return None
 
